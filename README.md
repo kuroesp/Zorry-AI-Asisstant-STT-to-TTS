@@ -1,7 +1,7 @@
 
 <div align ="center">
   
-  # 🤖 Zorry AI-Asisstant-STT to TTS v0.3.0
+  # 🤖 Zorry AI-Asisstant-STT to TTS v0.3.1
   ### Real-time Edge Voice System
 
 
