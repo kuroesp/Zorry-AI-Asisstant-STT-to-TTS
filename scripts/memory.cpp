@@ -1,7 +1,11 @@
 #include "memory.h"
+#include <SD.h>
+#include <SPI.h>
+
 bool sdReady = false;
 
-// you can change memory script in another language (indonesia in default) 
+// you can change memory script in another language (indonesia in default)
+
 // ================= HELPER =================
 String waitForInput(String prompt) {
   Serial.println(prompt);
@@ -27,7 +31,27 @@ String waitForInput(String prompt) {
   return input;
 }
 
-// ================= INIT =================
+// ================= INIT SD (SPI + RETRY) =================
+// Kartu butuh waktu setelah power-up, dan 1 MHz lebih toleran terhadap kabel breadboard.
+static bool initSD() {
+  delay(300);
+  pinMode(SD_CS, OUTPUT);
+  digitalWrite(SD_CS, HIGH);
+  SPI.begin(SD_SCK, SD_MISO, SD_MOSI, SD_CS);
+
+  for (int i = 1; i <= 3; i++) {
+    if (SD.begin(SD_CS, SPI, 1000000)) {
+      Serial.printf("✅ SD OK (percobaan %d)\n", i);
+      return true;
+    }
+    Serial.printf("❌ SD gagal (percobaan %d)\n", i);
+    SD.end();
+    delay(300);
+  }
+  return false;
+}
+
+// ================= FILE HELPER =================
 bool createFileIfNotExist(const char* path, const char* defaultContent) {
   if (!SD.exists(path)) {
     File f = SD.open(path, FILE_WRITE);
@@ -42,170 +66,20 @@ bool createFileIfNotExist(const char* path, const char* defaultContent) {
   return true;
 }
 
+// ================= INIT MEMORY =================
 bool initMemory() {
   Serial.println("🔄 Init SD Card...");
-  Serial.println("─────────────────────────────");
 
-  // ===== STEP 1: PAKSA CS HIGH =====
-  pinMode(SD_CS, OUTPUT);
-  digitalWrite(SD_CS, HIGH);
-  delay(200);
-  Serial.print("STEP 1 | CS (GPIO ");
-  Serial.print(SD_CS);
-  Serial.print(") HIGH → ");
-  Serial.println(digitalRead(SD_CS) == HIGH ? "✅ OK" : "❌ GAGAL — CS tidak bisa HIGH");
-
-  // ===== STEP 2: CEK PIN SEBELUM SPI =====
-  Serial.println("─────────────────────────────");
-  Serial.println("STEP 2 | Cek pin sebelum SPI.begin:");
-
-  pinMode(18, INPUT);  // SCK
-  pinMode(19, INPUT);  // MISO
-  pinMode(23, INPUT);  // MOSI
-
-  int sck  = digitalRead(18);
-  int miso = digitalRead(19);
-  int mosi = digitalRead(23);
-  int cs   = digitalRead(SD_CS);
-
-  Serial.print("  SCK  (GPIO 18) : "); Serial.print(sck);
-  Serial.println(sck == 0 ? " ← ⚠️ LOW (mungkin short ke GND)" : " ← OK");
-
-  Serial.print("  MISO (GPIO 19) : "); Serial.print(miso);
-  if (miso == 0) Serial.println(" ← ⚠️ LOW sebelum SPI — kemungkinan short ke GND atau pin DO modul SD terhubung ke sesuatu");
-  else           Serial.println(" ← OK (floating HIGH)");
-
-  Serial.print("  MOSI (GPIO 23) : "); Serial.print(mosi);
-  Serial.println(" ← info saja");
-
-  Serial.print("  CS   (GPIO ");
-  Serial.print(SD_CS);
-  Serial.print(") : "); Serial.print(cs);
-  Serial.println(cs == HIGH ? " ← ✅ HIGH (benar)" : " ← ❌ LOW — CS harus HIGH saat idle");
-
-  // ===== STEP 3: INIT SPI =====
-  Serial.println("─────────────────────────────");
-  Serial.println("STEP 3 | SPI.begin(18, 19, 23, CS)...");
-  SPI.begin(18, 19, 23, SD_CS);
-  delay(100);
-  Serial.println("  ✅ SPI.begin selesai");
-
-  // ===== STEP 4: CEK SPI RESPONSE =====
-  Serial.println("─────────────────────────────");
-  Serial.println("STEP 4 | Kirim 0xFF ke card, baca respon MISO:");
-
-  SPI.beginTransaction(SPISettings(400000, MSBFIRST, SPI_MODE0));
-  digitalWrite(SD_CS, LOW);
-  delay(10);
-  byte resp = SPI.transfer(0xFF);
-  digitalWrite(SD_CS, HIGH);
-  SPI.endTransaction();
-
-  Serial.print("  SPI response : 0x");
-  Serial.println(resp, HEX);
-
-  if (resp == 0xFF) {
-    Serial.println("  ❌ 0xFF — MISO tidak terhubung sama sekali");
-    Serial.println("     → Cek jumper DO modul SD → GPIO 19 ESP32");
-    Serial.println("     → Pastikan tidak ada baris breadboard yang kosong di antaranya");
-  } else if (resp == 0x00) {
-    Serial.println("  ❌ 0x00 — MISO short ke GND");
-    Serial.println("     → Ada pin lain di baris horizontal yang sama dengan MISO");
-    Serial.println("     → Geser modul SD ke baris breadboard yang benar-benar kosong");
-  } else {
-    Serial.print("  ✅ Card merespon (0x");
-    Serial.print(resp, HEX);
-    Serial.println(") — MISO terhubung dengan benar");
-  }
-
-  // ===== STEP 5: CEK CARD TYPE =====
-  Serial.println("─────────────────────────────");
-  Serial.println("STEP 5 | Cek card type & size:");
-  SD.begin(SD_CS, SPI, 400000);
-
-  uint8_t cardType = SD.cardType();
-  Serial.print("  Card type : ");
-  switch (cardType) {
-    case CARD_NONE:
-      Serial.println("❌ CARD_NONE — card tidak terdeteksi");
-      Serial.println("     → Penyebab: MISO/MOSI/SCK tidak terhubung, atau VCC kurang");
-      break;
-    case CARD_MMC:
-      Serial.println("MMC ✅");
-      break;
-    case CARD_SD:
-      Serial.println("SD ✅");
-      break;
-    case CARD_SDHC:
-      Serial.println("SDHC ✅");
-      break;
-    default:
-      Serial.println("Unknown ⚠️ — card ada tapi tidak dikenali");
-      break;
-  }
-
-  uint64_t cardSize = SD.cardSize() / (1024 * 1024);
-  Serial.print("  Card size : ");
-  Serial.print(cardSize);
-  Serial.println(" MB");
-
-  if (cardSize == 0 && cardType != CARD_NONE) {
-    Serial.println("  ⚠️ Size 0 tapi card terdeteksi — kemungkinan filesystem corrupt");
-  }
-
-  SD.end();
-  delay(100);
-
-  // ===== STEP 6: MOUNT DENGAN BERBAGAI SPEED =====
-  Serial.println("─────────────────────────────");
-  Serial.println("STEP 6 | Mount filesystem:");
-
-  uint32_t speeds[] = { 400000, 1000000, 4000000, 20000000 };
-  String   labels[] = { "400kHz", "1MHz", "4MHz", "20MHz" };
-  bool     mounted  = false;
-
-  for (int i = 0; i < 4; i++) {
-    Serial.print("  Coba " + labels[i] + " ... ");
-    if (SD.begin(SD_CS, SPI, speeds[i])) {
-      Serial.println("✅ BERHASIL!");
-      Serial.println("  >>> Speed optimal: " + labels[i]);
-      mounted = true;
-      break;
-    } else {
-      Serial.println("❌");
-      SD.end();
-      delay(100);
-    }
-  }
-
-  // ===== STEP 7: DIAGNOSIS AKHIR =====
-  Serial.println("─────────────────────────────");
-  if (!mounted) {
-    Serial.println("STEP 7 | ❌ DIAGNOSIS AKHIR:");
-    Serial.print("  MISO (GPIO 19) state : "); Serial.println(digitalRead(19));
-    Serial.print("  CS   (GPIO ");
-    Serial.print(SD_CS);
-    Serial.print(") state : "); Serial.println(digitalRead(SD_CS));
-
-    if (resp == 0xFF) {
-      Serial.println("  → MASALAH: MISO tidak terhubung (DO modul SD → GPIO 19)");
-    } else if (resp == 0x00) {
-      Serial.println("  → MASALAH: MISO short ke GND (pin lain di baris yang sama)");
-    } else if (cardType == CARD_NONE) {
-      Serial.println("  → MASALAH: Card terdeteksi SPI tapi tidak mount");
-      Serial.println("     Kemungkinan: filesystem bukan FAT32, atau card corrupt");
-      Serial.println("     Solusi: format ulang ke FAT32 lewat PC");
-    } else {
-      Serial.println("  → MASALAH: Tidak diketahui — coba ganti SD card");
-    }
-
+  if (!initSD()) {
+    Serial.println("❌ SD Card tidak terbaca");
+    Serial.println("   → cek VCC 3V3, kapasitor di VCC-GND, dan format FAT32");
+    sdReady = false;
     return false;
   }
 
-  Serial.println("STEP 7 | ✅ SD Card siap digunakan");
-  Serial.println("─────────────────────────────");
+  Serial.printf("   Card type: %d   size: %llu MB\n",
+                SD.cardType(), SD.cardSize() / (1024ULL * 1024ULL));
 
-  // ===== BUAT FILE JIKA BELUM ADA =====
   createFileIfNotExist(CORE_MEMORY_FILE,
     "{"
       "\"user_name\":\"\","
@@ -238,7 +112,9 @@ bool initMemory() {
       "\"extra_facts\":[]"
     "}"
   );
+
   sdReady = true;
+  Serial.println("✅ SD Card siap digunakan");
   return true;
 }
 
@@ -345,7 +221,7 @@ String buildSystemPrompt(String userText) {
 
   if(!SD.begin(SD_CS)){
 
-    return;
+    return "";
   }
 
   // ===== 1. CORE MEMORY — selalu ada =====
@@ -446,7 +322,7 @@ String buildSystemPrompt(String userText) {
 
   // ===== GABUNGKAN JADI SYSTEM PROMPT =====
   String prompt =
-    "You are a AI named Warren. "; // you can change his/her personality
+    "Kamu adalah AI Zorry, jawabannya praktis, santai tapi bisa serius. Selalu jawab pertanyaan dengan menyebut nama pemilik seperti (nama kalian)"; // you can change his/her personality
     
 
   if (coreContext.length() > 0) {
