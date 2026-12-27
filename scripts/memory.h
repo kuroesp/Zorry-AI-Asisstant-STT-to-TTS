@@ -4,13 +4,18 @@
 #include <SPI.h>
 #include <ArduinoJson.h>
 
-#define SD_CS 5
+// ===== PIN SD (sesuai wiring) =====
+#define SD_CS    5
+#define SD_SCK   18
+#define SD_MISO  19
+#define SD_MOSI  23
 
 extern bool sdReady;
+
 // ===== FILE PATHS =====
-#define CORE_MEMORY_FILE    "/core.json"      // identitas dasar
-#define CONTEXT_MEMORY_FILE "/context.json"   // konteks percakapan aktif
-#define ONDEMAND_MEMORY_FILE "/ondemand.json" // fakta detail
+#define CORE_MEMORY_FILE     "/core.json"      // identitas dasar
+#define CONTEXT_MEMORY_FILE  "/context.json"   // konteks percakapan aktif
+#define ONDEMAND_MEMORY_FILE "/ondemand.json"  // fakta detail
 
 bool initMemory();
 
@@ -26,7 +31,7 @@ bool saveOnDemandMemory(const String& jsonStr);
 
 // ===== BUILD PROMPT =====
 // dipanggil dari ai_client.cpp
-String buildSystemPrompt(String userText);  // otomatis pilih memory yang relevan
+String buildSystemPrompt(String userText);   // otomatis pilih memory yang relevan
 
 // ===== UPDATE CONTEXT =====
 void updateContext(String userText, String aiReply);
