@@ -7,15 +7,8 @@
 #include <SD.h>
 #include <SPI.h>
 #include <tts_client.h>
+#include "secrets.h"
 
-// SETIAP FUNCTION DALAM MAINCPP
-// 1. ensurewifi = fungsinya adalah untuk connect dengan wifi karena selesai TTS wifi dimatikan untuk mereset stack
-// 2. processaudio = fungsinya untuk melakukan callback, ketika ada data mic masuk di proses ke STT secara bertahap chunk demi chunk lalu mereset buffer kembali baru menjadikan 1 sekmen dan dikirim ke STT (chunked streaming)
-// 3. setup = ada 4 initi2s (menghidupkan mic), initi2s speaker ( menghidupkan speaker), initmemory(memuat sd card, dan membuat file json jika belum ada untuk memasukan data user), wifi begin(conecct ke wifi)
-// 4. loop = cek serial command apakah ada code -memori/-mem -> reset buffer dan VAD aktif ketika ada suara yang terdeteksi oleh VAD -> melakukan recordaudiostream 8 detik max, VAD akan otomatis diam ketika user berhenti ngomong -> kirim sisa audio terakhir dan menjadikannya 1 segment atau 1 kalimat utuh -> lalu jalankan fucntion sendtoai dan mulai load memori khususnya core memory, kirim ke OpenRouter ai dan mendapatkan reply dari ai -> reply ai dikirim ke server.py python untuk menerima PCM audio lalu dikonversi ke mp3, putar lewat i2sSpeaker -> wifi yang awallnya disconnect tadi di connectkan kembali untuk mendeteksi suara lagi, dan cek heap memori jika aman lanjut jika tidak rebooting. 
-// ===== WIFI =====
-#define WIFI_SSID "" // your wifi
-#define WIFI_PASS "" // your pass
 
 // ===== BUFFER =====
 #define MAX_AUDIO_SIZE 64000
@@ -52,14 +45,16 @@ void ensureWiFi() {
 }
 
 // ================= AUDIO CALLBACK =================
+// Dipanggil dari recordAudioStream untuk setiap blok audio yang termasuk ucapan
 void processAudio(int16_t* data, size_t length) {
-  size_t bytes = length * 2;
+  size_t bytes = length * sizeof(int16_t);
 
   if (audioIndex + bytes <= MAX_AUDIO_SIZE) {
     memcpy(audioData + audioIndex, data, bytes);
     audioIndex += bytes;
   }
 
+  // Buffer penuh sebelum ucapan selesai: kirim sebagian, lalu mulai lagi
   if (audioIndex >= MAX_AUDIO_SIZE) {
     if (hasValidSpeech) {
       Serial.println("🚀 Kirim chunk...");
@@ -81,20 +76,19 @@ void setup() {
 
   Serial.println("\n=== BOOTING SYSTEM ===");
 
-  // ===== 1. INIT I2S MIC =====
+  // ===== 1. INIT MIC =====
   Serial.println("🎙️ Init I2S MIC...");
-  initI2S();
+  if (!initMic()) {
+    Serial.println("❌ Mic gagal init, cek log [MIC INIT]");
+  }
   delay(200);
 
-  // ===== 2. INIT I2S SPEAKER =====
+  // ===== 2. INIT SPEAKER =====
   Serial.println("🔊 Init I2S Speaker...");
   initI2SSpeaker();
   delay(200);
 
-  // ===== 3. TEST SPEAKER =====
-  // testSpeaker();  // uncomment kalau mau test nada
-
-  // ===== 4. INIT MEMORY (SD Card) =====
+  // ===== 3. INIT MEMORY (SD Card) =====
   bool sdOk = initMemory();
   if (!sdOk) {
     Serial.println("⚠️ SD tidak siap, AI jalan tanpa memori");
@@ -102,7 +96,7 @@ void setup() {
     Serial.println("✅ Memory siap");
   }
 
-  // ===== 5. WIFI =====
+  // ===== 4. WIFI =====
   WiFi.begin(WIFI_SSID, WIFI_PASS);
   Serial.print("Connecting WiFi");
   while (WiFi.status() != WL_CONNECTED) {
@@ -143,17 +137,17 @@ void loop() {
     }
   }
 
-  // ===== RESET AUDIO STATE =====
+  // ===== RESET STATE =====
   audioIndex     = 0;
   fullText       = "";
   hasValidSpeech = false;
   speechEnded    = false;
 
-  // ===== RECORD =====
+  // ===== RECORD (VAD + callback) =====
   Serial.println("🎧 Listening...");
   recordAudioStream(processAudio, 8);
 
-  // ===== LAST CHUNK =====
+  // ===== SISA AUDIO TERAKHIR =====
   if (audioIndex > 0 && hasValidSpeech) {
     Serial.println("📦 Kirim chunk terakhir...");
     ensureWiFi();
@@ -165,7 +159,7 @@ void loop() {
 
   fullText.trim();
 
-  // ===== AI PROCESS =====
+  // ===== AI =====
   if (fullText.length() > 0) {
     Serial.println("\n=============================");
     Serial.println("USER: " + fullText);
