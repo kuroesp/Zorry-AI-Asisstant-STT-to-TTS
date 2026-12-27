@@ -1,45 +1,48 @@
 #include "tts_client.h"
+#include <WiFi.h>
 #include <WiFiClient.h>
+#include <ArduinoJson.h>
+#include <math.h>
 #include "driver/i2s.h"
 
-#define TTS_SERVER_IP   "192.168.100.12"
-#define TTS_SERVER_PORT 5050
+#define TTS_SERVER_IP    "192.168.1.13"   // IP PC yang menjalankan server.py
+#define TTS_SERVER_PORT  5050
+#define TTS_TIMEOUT_MS   90000            // server butuh waktu membuat audio
 
 #define I2S_SPK_PORT I2S_NUM_1
-#define SPK_BCLK 26
-#define SPK_WS   25
-#define SPK_DOUT 22
+#define SPK_BCLK     26
+#define SPK_WS       25
+#define SPK_DOUT     22
+#define SPK_RATE     24000                // harus sama dengan -ar di server.py
+#define SPK_VOLUME   1.0f                 // 1.0 = asli
 
-// untuk tes speaker ketika setup
+// ================= TES SPEAKER =================
 void testSpeaker() {
   Serial.println("🔊 Test tone...");
+  static int16_t buf[240];                // 10 ms pada 24 kHz
+  float ph = 0;
+  size_t written = 0;
 
-  const int SAMPLES = 48000; // 1 detik
-  int16_t* buf = (int16_t*)malloc(SAMPLES * sizeof(int16_t));
-  if (!buf) { Serial.println("❌ malloc gagal"); return; }
-
-  // generate sine 440Hz
-  for (int i = 0; i < SAMPLES; i++) {
-    buf[i] = (int16_t)(10000.0f * sin(2.0f * PI * 440.0f * i / 16000.0f));
+  for (int b = 0; b < 100; b++) {         // sekitar 1 detik
+    for (int i = 0; i < 240; i++) {
+      buf[i] = (int16_t)(8000.0f * sinf(ph));
+      ph += 2.0f * PI * 440.0f / SPK_RATE;
+      if (ph > 2.0f * PI) ph -= 2.0f * PI;
+    }
+    i2s_write(I2S_SPK_PORT, buf, sizeof(buf), &written, portMAX_DELAY);
   }
-
-  size_t bytesWritten = 0;
-  esp_err_t err = i2s_write(I2S_SPK_PORT, buf, SAMPLES * sizeof(int16_t), &bytesWritten, portMAX_DELAY);
-  Serial.printf("i2s_write: %s | written: %d\n", esp_err_to_name(err), (int)bytesWritten);
-
-  free(buf);
+  delay(200);
+  i2s_zero_dma_buffer(I2S_SPK_PORT);
   Serial.println("✅ Test selesai");
 }
 
-// setup hardware dari speaker agar menyamakan extension pada esp32 dan server.py
+// ================= INIT SPEAKER =================
 void initI2SSpeaker() {
   Serial.println("🔧 Init I2S Speaker...");
 
-  i2s_driver_uninstall(I2S_SPK_PORT);
-
   i2s_config_t config = {
     .mode                 = (i2s_mode_t)(I2S_MODE_MASTER | I2S_MODE_TX),
-    .sample_rate          = 48000,
+    .sample_rate          = SPK_RATE,
     .bits_per_sample      = I2S_BITS_PER_SAMPLE_16BIT,
     .channel_format       = I2S_CHANNEL_FMT_ONLY_RIGHT,
     .communication_format = I2S_COMM_FORMAT_STAND_I2S,
@@ -51,198 +54,124 @@ void initI2SSpeaker() {
     .fixed_mclk           = 0
   };
 
-  i2s_pin_config_t pin_config = {
-    .bck_io_num   = SPK_BCLK,
-    .ws_io_num    = SPK_WS,
-    .data_out_num = SPK_DOUT,
-    .data_in_num  = I2S_PIN_NO_CHANGE
-  };
+  i2s_pin_config_t pins = {};
+  pins.mck_io_num   = I2S_PIN_NO_CHANGE;
+  pins.bck_io_num   = SPK_BCLK;
+  pins.ws_io_num    = SPK_WS;
+  pins.data_out_num = SPK_DOUT;
+  pins.data_in_num  = I2S_PIN_NO_CHANGE;
 
-  esp_err_t err;
-  err = i2s_driver_install(I2S_SPK_PORT, &config, 0, NULL);
-  Serial.printf("i2s_driver_install: %s\n", esp_err_to_name(err));
-
-  err = i2s_set_pin(I2S_SPK_PORT, &pin_config);
-  Serial.printf("i2s_set_pin: %s\n", esp_err_to_name(err));
-
+  esp_err_t e1 = i2s_driver_install(I2S_SPK_PORT, &config, 0, NULL);
+  esp_err_t e2 = i2s_set_pin(I2S_SPK_PORT, &pins);
+  Serial.printf("[SPK INIT] install=%s pin=%s\n",
+                esp_err_to_name(e1), esp_err_to_name(e2));
   i2s_zero_dma_buffer(I2S_SPK_PORT);
-
-  Serial.println("✅ I2S Speaker Ready");
 }
 
-bool streamTTS(String text) {
+// ================= BACA 1 BARIS =================
+static bool readLine(WiFiClient& client, String& line) {
+  line = "";
+  unsigned long start = millis();
+  while (millis() - start < TTS_TIMEOUT_MS) {
+    if (client.available()) {
+      char c = client.read();
+      if (c == '\n') { line.trim(); return true; }
+      line += c;
+    } else if (!client.connected()) {
+      return false;
+    } else {
+      delay(2);
+    }
+  }
+  return false;
+}
 
-  WiFiClient client;    //connect ke server.py
-  client.setTimeout(15000);
+// ================= STREAM TTS =================
+bool streamTTS(String text) {
+  WiFiClient client;
 
   Serial.println("🌐 Connecting TTS...");
   if (!client.connect(TTS_SERVER_IP, TTS_SERVER_PORT)) {
-    Serial.println("❌ Gagal konek");
+    Serial.println("❌ Gagal konek ke server TTS");
     return false;
   }
 
-  String safeText = text;
-  safeText.replace("\"", "'");
-  String body = "{\"text\":\"" + safeText + "\"}";
+  // JSON dibuat ArduinoJson, jadi enter, kutip, dan "\" otomatis di-escape
+  DynamicJsonDocument doc(text.length() + 256);
+  doc["text"] = text;
+  String body;
+  serializeJson(doc, body);
 
-  client.println("POST /tts HTTP/1.0");
-  client.println("Host: " + String(TTS_SERVER_IP));
-  client.println("Content-Type: application/json");
-  client.println("Content-Length: " + String(body.length()));
-  client.println("Connection: close");
-  client.println();
+  client.print("POST /tts HTTP/1.0\r\n");
+  client.print("Host: " TTS_SERVER_IP "\r\n");
+  client.print("Content-Type: application/json\r\n");
+  client.print("Content-Length: " + String(body.length()) + "\r\n");
+  client.print("Connection: close\r\n\r\n");
   client.print(body);
 
-  // ================= SKIP HEADER =================
-  // mulai skip header dari http karena hanya butuh binary pcm 
-  Serial.println("⏭ Skipping HTTP header...");
-  int headerLines = 0;
-  while (client.connected()) {
-    String line = client.readStringUntil('\n');
-    Serial.printf("  HDR[%d]: '%s'\n", headerLines, line.c_str());
-    headerLines++;
-    if (line == "\r" || line.length() == 0) break;
-    if (headerLines > 30) {
-      Serial.println("❌ Header abort");
-      client.stop();
-      return false;
-    }
+  // ===== TUNGGU BALASAN PERTAMA =====
+  unsigned long mulai = millis();
+  String line;
+  if (!readLine(client, line)) {
+    Serial.printf("❌ Server tidak membalas setelah %lu ms (WiFi status %d)\n",
+                  millis() - mulai, WiFi.status());
+    client.stop();
+    return false;
   }
-  Serial.printf("✅ Header selesai (%d lines)\n", headerLines);
+  Serial.printf("⏱ Balasan setelah %lu ms\n", millis() - mulai);
 
-  // ================= MALLOC =================
-  const int CHUNK = 1024;
-  uint8_t* buf = (uint8_t*)malloc(CHUNK);
-  int16_t* out = (int16_t*)malloc(CHUNK * sizeof(int16_t)); // 2048 bytes
+  int status = line.length() >= 12 ? line.substring(9, 12).toInt() : -1;
 
-  if (!buf || !out) {
-    Serial.println("❌ malloc gagal");
-    free(buf);
-    free(out);
+  // ===== LEWATI HEADER =====
+  bool headerOk = false;
+  while (readLine(client, line)) {
+    if (line.length() == 0) { headerOk = true; break; }
+  }
+  if (!headerOk || status != 200) {
+    Serial.printf("❌ TTS HTTP %d, lihat terminal server.py\n", status);
     client.stop();
     return false;
   }
 
-  Serial.printf("✅ malloc OK: buf=%p out=%p\n", buf, out);
+  // ===== STREAM PCM =====
+  static uint8_t buf[1024];
+  int leftover = 0;
+  size_t totalBytes = 0;
+  unsigned long lastData = millis();
+
   Serial.println("🔊 Streaming PCM...");
+  while (client.connected() || client.available()) {
+    if (client.available() <= 0) {
+      if (millis() - lastData > TTS_TIMEOUT_MS) break;
+      delay(1);
+      continue;
+    }
 
-  int leftover      = 0;
-  size_t bytesWritten = 0;
-  int totalBytes    = 0;
-  int totalSamples  = 0;
-  int chunkCount    = 0;
-  int32_t pcmSum    = 0;
-  int16_t pcmMin    = 0;
-  int16_t pcmMax    = 0;
+    int got = client.read(buf + leftover, sizeof(buf) - leftover);
+    if (got <= 0) continue;
+    lastData = millis();
 
-  // ================= STREAM LOOP =================
-  while (client.connected()) {
-    int avail = client.available();
-    if (avail <= 0) { delay(1); continue; }
-
-    int toRead = min(avail, CHUNK - leftover);
-    int got    = client.read(buf + leftover, toRead);
-    int total  = got + leftover;
-
+    int total   = got + leftover;
     int aligned = total & ~1;
-    leftover    = total - aligned;
+    int16_t* pcm = (int16_t*)buf;
 
-    if (aligned > 0) {
-      int samples = aligned / 2;
-      totalBytes  += aligned;
-      totalSamples += samples;
-      chunkCount++;
-
-      // ================= DEBUG RAW BYTES chunk#1 =================
-      if (chunkCount == 1) {
-        Serial.println("=== RAW BYTES chunk#1 (first 16) ===");
-        for (int i = 0; i < min(16, aligned); i++) {
-          Serial.printf("%02X ", buf[i]);
-        }
-        Serial.println();
-      }
-
-      // ================= CONVERT uint8 -> int16 =================
-      // fungsinya agar lebih ringan, lebih tajam suaranya, agar sesuai dengan extension esp32 dan max98357a juga 
-      for (int i = 0; i < samples; i++) {
-        int idx = i * 2;
-        out[i]  = (int16_t)((uint16_t)buf[idx] | ((uint16_t)buf[idx + 1] << 8));
-
-        if (out[i] > pcmMax) pcmMax = out[i];
-        if (out[i] < pcmMin) pcmMin = out[i];
-        pcmSum += abs(out[i]);
-      }
-
-      // ================= DEBUG PCM VALUES =================
-      if (chunkCount <= 5) {
-        // print 16 sample pertama dari tiap chunk awal
-        Serial.printf("\n--- Chunk#%d PCM samples (first 16) ---\n", chunkCount);
-        for (int i = 0; i < min(16, samples); i++) {
-          Serial.printf("[%3d] %6d  ", i, out[i]);
-          if ((i + 1) % 4 == 0) Serial.println();
-        }
-        Serial.println();
-      }
-
-      // setiap 10 chunk print 4 sample + stats sementara
-    //  if (chunkCount % 10 == 0) {
-       // Serial.printf(
-        //  "Chunk#%d | bytes=%d | samples=%d | "
-        //  "pcm[0..3]: %d %d %d %d | "
-        //  "min=%d max=%d avg=%d\n",
-        //  chunkCount, aligned, samples,
-        //  out[0], out[1], out[2], out[3],
-        //  (int)pcmMin, (int)pcmMax,
-        //  (int)(pcmSum / totalSamples)
-      //  );
-    //  }
-
-      // ================= I2S WRITE 16BIT =================
-      // data max98357a dibaca oleh pin dan diteruskan ke speaker secara realtime streaming
-      esp_err_t err = i2s_write(
-        I2S_SPK_PORT,
-        out,
-        samples * sizeof(int16_t),
-        &bytesWritten,
-        portMAX_DELAY
-      );
-
-      if (chunkCount <= 3) {
-        Serial.printf("  → i2s write: %s | bytesWritten: %d\n",
-          esp_err_to_name(err), (int)bytesWritten);
-      }
+    for (int i = 0; i < aligned / 2; i++) {
+      int32_t v = (int32_t)(pcm[i] * SPK_VOLUME);
+      pcm[i] = (int16_t)constrain(v, -32768, 32767);
     }
 
-    if (leftover > 0) {
-      buf[0] = buf[aligned];
-    }
+    size_t written = 0;
+    i2s_write(I2S_SPK_PORT, buf, aligned, &written, portMAX_DELAY);
+    totalBytes += aligned;
+
+    leftover = total - aligned;
+    if (leftover) buf[0] = buf[aligned];
   }
 
-  free(buf);
-  free(out);
   client.stop();
+  delay(200);                          // biarkan ekor audio selesai diputar
   i2s_zero_dma_buffer(I2S_SPK_PORT);
 
-  // ================= SUMMARY =================
-  Serial.println("\n=== PCM SUMMARY ===");
-  Serial.printf("Total bytes    : %d\n", totalBytes);
-  Serial.printf("Total samples  : %d\n", totalSamples);
-  Serial.printf("Total chunks   : %d\n", chunkCount);
-  Serial.printf("PCM min        : %d\n", (int)pcmMin);
-  Serial.printf("PCM max        : %d\n", (int)pcmMax);
-  Serial.printf("PCM avg abs    : %d\n",
-    totalSamples > 0 ? (int)(pcmSum / totalSamples) : 0);
-
-  if (chunkCount == 0) {
-    Serial.println("❌ TIDAK ADA DATA");
-  } else if (pcmSum == 0) {
-    Serial.println("⚠️  PCM ALL ZERO → ffmpeg/edge-tts gagal");
-  } else if (pcmMax < 100 && pcmMin > -100) {
-    Serial.println("⚠️  PCM sangat kecil");
-  } else {
-    Serial.println("✅ PCM ada sinyal → cek wiring jika tidak ada suara");
-  }
-
-  Serial.println("✅ TTS selesai");
-  return true;
+  Serial.printf("✅ TTS selesai, %u byte\n", (unsigned)totalBytes);
+  return totalBytes > 0;
 }
