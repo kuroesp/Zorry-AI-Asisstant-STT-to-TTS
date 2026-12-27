@@ -1,112 +1,141 @@
 
+
 #include "stt_client.h"
+#include "audio_capture.h"   // SAMPLE_RATE
+#include "secrets.h"         // GROQ_API_KEY, lihat catatan di bawah
 #include <WiFiClientSecure.h>
 #include <ArduinoJson.h>
 
-#define GROQ_API_KEY "" // your api key grog
-
-#define STT_HOST  "api.groq.com"
-#define STT_PATH  "/openai/v1/audio/transcriptions"
-#define STT_MODEL "whisper-large-v3-turbo" //model ai
-
+#define STT_HOST          "api.groq.com"
+#define STT_PATH          "/openai/v1/audio/transcriptions"
+#define STT_MODEL         "whisper-large-v3-turbo"
+#define STT_TIMEOUT_MS    15000
+#define STT_MAX_ATTEMPTS  2
+#define NO_SPEECH_LIMIT   0.6f
 
 // ================= HALLUCINATION FILTER =================
-// fungsi ishallucination adalah mencegah ai menebak-nebak kata yang sebenarnya noise malah menjadi kata asal seperti "terimakasih", ini dianggap reply yang tidak valid.
-// fungisnya juga memfilter kata yang jika terlalu pendek akan nonvalid reply
+// Membuang hasil yang kosong, terlalu pendek, atau kata umum yang sering muncul
+// dari Whisper saat audionya hening/noise (misalnya "terima kasih", "intro").
 bool isHallucination(String text) {
   String lower = text;
   lower.toLowerCase();
   lower.trim();
 
-  if (lower.length() == 0) return true;
+  if (lower.length() < 2) return true;
 
   bool hasLetter = false;
-  for (int i = 0; i < (int)lower.length(); i++) {
+  for (size_t i = 0; i < lower.length(); i++) {
     if (isAlpha(lower[i])) { hasLetter = true; break; }
   }
   if (!hasLetter) return true;
 
-  const char* soloBlacklist[] = {
+  const char* blacklist[] = {
     "you", "the", "thank you", "thanks", "bye",
-    "okay", "ok", ".", "...", "subscribe",
-    "terima kasih.", "terimakasih."
+    "okay", "ok", "subscribe", "intro",
+    "terima kasih", "terima kasih.", "terimakasih", "terimakasih.",
+    "sampai jumpa", "sampai jumpa."
   };
-
-  int count = sizeof(soloBlacklist) / sizeof(soloBlacklist[0]);
-  for (int i = 0; i < count; i++) {
-    if (lower == String(soloBlacklist[i])) return true;
+  for (size_t i = 0; i < sizeof(blacklist) / sizeof(blacklist[0]); i++) {
+    if (lower == String(blacklist[i])) return true;
   }
-
-  if (lower.length() < 2) return true;
   return false;
 }
 
-// ← harus ada di sini, SEBELUM sendToSTT()
-// fungsinya supaya mengubah pcm RAW menjadi data format WAV (sample rate 16 khz, mono, 16bit)
+// ================= WAV HEADER =================
+// Mengubah PCM mentah menjadi header WAV 44 byte (16 kHz, mono, 16-bit)
 void writeWavHeader(uint8_t* header, int dataSize) {
   int sampleRate    = SAMPLE_RATE;
   int numChannels   = 1;
   int bitsPerSample = 16;
   int byteRate      = sampleRate * numChannels * bitsPerSample / 8;
   int blockAlign    = numChannels * bitsPerSample / 8;
+  int fileSize      = dataSize + 36;
 
-  header[0] = 'R'; header[1] = 'I'; header[2] = 'F'; header[3] = 'F';
+  memcpy(header + 0,  "RIFF", 4);
+  header[4] = fileSize & 0xFF;        header[5] = (fileSize >> 8) & 0xFF;
+  header[6] = (fileSize >> 16) & 0xFF; header[7] = (fileSize >> 24) & 0xFF;
+  memcpy(header + 8,  "WAVE", 4);
+  memcpy(header + 12, "fmt ", 4);
 
-  int fileSize = dataSize + 36;
-  header[4] = fileSize & 0xFF;
-  header[5] = (fileSize >> 8) & 0xFF;
-  header[6] = (fileSize >> 16) & 0xFF;
-  header[7] = (fileSize >> 24) & 0xFF;
-
-  header[8]  = 'W'; header[9]  = 'A'; header[10] = 'V'; header[11] = 'E';
-  header[12] = 'f'; header[13] = 'm'; header[14] = 't'; header[15] = ' ';
-
-  header[16] = 16; header[17] = 0; header[18] = 0; header[19] = 0;
-  header[20] = 1;  header[21] = 0;
-
+  header[16] = 16; header[17] = 0; header[18] = 0; header[19] = 0;   // ukuran chunk fmt
+  header[20] = 1;  header[21] = 0;                                    // PCM
   header[22] = numChannels; header[23] = 0;
 
-  header[24] = sampleRate & 0xFF;
-  header[25] = (sampleRate >> 8) & 0xFF;
-  header[26] = (sampleRate >> 16) & 0xFF;
-  header[27] = (sampleRate >> 24) & 0xFF;
+  header[24] = sampleRate & 0xFF;        header[25] = (sampleRate >> 8) & 0xFF;
+  header[26] = (sampleRate >> 16) & 0xFF; header[27] = (sampleRate >> 24) & 0xFF;
 
-  header[28] = byteRate & 0xFF;
-  header[29] = (byteRate >> 8) & 0xFF;
-  header[30] = (byteRate >> 16) & 0xFF;
-  header[31] = (byteRate >> 24) & 0xFF;
+  header[28] = byteRate & 0xFF;        header[29] = (byteRate >> 8) & 0xFF;
+  header[30] = (byteRate >> 16) & 0xFF; header[31] = (byteRate >> 24) & 0xFF;
 
   header[32] = blockAlign; header[33] = 0;
   header[34] = bitsPerSample; header[35] = 0;
 
-  header[36] = 'd'; header[37] = 'a'; header[38] = 't'; header[39] = 'a';
-
-  header[40] = dataSize & 0xFF;
-  header[41] = (dataSize >> 8) & 0xFF;
-  header[42] = (dataSize >> 16) & 0xFF;
-  header[43] = (dataSize >> 24) & 0xFF;
+  memcpy(header + 36, "data", 4);
+  header[40] = dataSize & 0xFF;        header[41] = (dataSize >> 8) & 0xFF;
+  header[42] = (dataSize >> 16) & 0xFF; header[43] = (dataSize >> 24) & 0xFF;
 }
 
-// baru di sini sendToSTT()
-// mengirim  ke ai untuk diubah menjadi kata. connect ke ai api.grog.com  -> kalo gagal koneksi coba lagi -> confersi file ke file upload dan bukan json biasa -> kirim request ke api -> menerima respon lalu mengolah data respon menjadi rapi (json parse) -> data yang rapi, sistem mengambil bagian response string saja (reply ai) -> masuk ke filtering noises text/kata random -> maka text reply ai berhasil
-String sendToSTT(uint8_t* data, size_t length) {
+// ================= BACA RESPON HTTP =================
+// Membaca status code, melewati header, lalu mengambil seluruh body.
+// Body dari Groq biasanya chunked, jadi JSON diambil dari '{' sampai '}' terakhir.
+static String readHttpResponse(WiFiClientSecure& client, int& status) {
+  status = -1;
+  unsigned long deadline = millis() + STT_TIMEOUT_MS;
 
-  for (int attempt = 1; attempt <= 2; attempt++) {
+  // baris pertama: "HTTP/1.1 200 OK"
+  bool gotStatus = false;
+  while (millis() < deadline) {
+    if (!client.available()) {
+      if (!client.connected()) break;
+      delay(5);
+      continue;
+    }
+    String line = client.readStringUntil('\n');
+    line.trim();
+    if (!gotStatus) {
+      if (line.length() >= 12) status = line.substring(9, 12).toInt();
+      gotStatus = true;
+      continue;
+    }
+    if (line.length() == 0) break;   // baris kosong = akhir header
+  }
+
+  // body
+  String body;
+  body.reserve(2048);
+  while (millis() < deadline) {
+    while (client.available()) body += (char)client.read();
+    if (!client.connected() && !client.available()) break;
+    delay(5);
+  }
+  return body;
+}
+
+static String extractJson(const String& body) {
+  int s = body.indexOf('{');
+  int e = body.lastIndexOf('}');
+  if (s < 0 || e < s) return "";
+  return body.substring(s, e + 1);
+}
+
+// ================= SEND TO STT =================
+// Alur: konek ke Groq -> kirim WAV (multipart) -> cek status HTTP -> parse JSON -> filter -> kembalikan teks.
+// Gagal mengembalikan "" (bukan string error), supaya tidak ikut terkirim ke AI.
+String sendToSTT(uint8_t* data, size_t length) {
+  if (length == 0) return "";
+
+  for (int attempt = 1; attempt <= STT_MAX_ATTEMPTS; attempt++) {
 
     WiFiClientSecure client;
     client.setInsecure();
     client.setTimeout(15);
 
-    Serial.print("Connecting to Groq (attempt ");
-    Serial.print(attempt);
-    Serial.println(")...");
-
+    Serial.printf("Connecting to Groq (attempt %d)...\n", attempt);
     if (!client.connect(STT_HOST, 443)) {
-      Serial.println("❌ Gagal konek, coba lagi...");
+      Serial.println("❌ Gagal konek ke Groq");
       delay(1000);
-      continue;  // ← retry
+      continue;   // hanya koneksi yang di-retry
     }
-
     Serial.println("Connected!");
 
     uint8_t wavHeader[44];
@@ -136,26 +165,23 @@ String sendToSTT(uint8_t* data, size_t length) {
 
     String closingPart = "--" + boundary + "--\r\n";
 
-    int totalBody = filePart.length() + 44 + length
-                  + modelPart.length()
-                  + langPart.length()
-                  + formatPart.length()
-                  + closingPart.length();
+    size_t totalBody = filePart.length() + sizeof(wavHeader) + length
+                     + modelPart.length() + langPart.length()
+                     + formatPart.length() + closingPart.length();
 
-    // ================= HTTP HEADER =================
-    client.println("POST " + String(STT_PATH) + " HTTP/1.1");
-    client.println("Host: " + String(STT_HOST));
-    client.println("Authorization: Bearer " + String(GROQ_API_KEY));
-    client.println("Content-Type: multipart/form-data; boundary=" + boundary);
-    client.println("Content-Length: " + String(totalBody));
-    client.println("Connection: close");
-    client.println();
+    // ===== HEADER HTTP =====
+    client.print("POST " + String(STT_PATH) + " HTTP/1.1\r\n");
+    client.print("Host: " + String(STT_HOST) + "\r\n");
+    client.print("Authorization: Bearer " + String(GROQ_API_KEY) + "\r\n");
+    client.print("Content-Type: multipart/form-data; boundary=" + boundary + "\r\n");
+    client.print("Content-Length: " + String(totalBody) + "\r\n");
+    client.print("Connection: close\r\n\r\n");
 
-    // ================= BODY =================
+    // ===== BODY =====
     client.print(filePart);
-    client.write(wavHeader, 44);
+    client.write(wavHeader, sizeof(wavHeader));
 
-    size_t chunkSize = 1024;
+    const size_t chunkSize = 1024;
     for (size_t i = 0; i < length; i += chunkSize) {
       size_t sendSize = min(chunkSize, length - i);
       client.write(data + i, sendSize);
@@ -166,65 +192,78 @@ String sendToSTT(uint8_t* data, size_t length) {
     client.print(langPart);
     client.print(formatPart);
     client.print(closingPart);
-
     Serial.println("Audio terkirim...");
-    delay(500);
 
-    // ================= RESPONSE =================
-    String body  = "";
-    bool isBody  = false;
-    long timeout = millis() + 15000;
-
-    while (millis() < timeout) {
-      while (client.available()) {
-        String line = client.readStringUntil('\n');
-        if (line == "\r") { isBody = true; continue; }
-        if (isBody) body += line;
-      }
-      if (!client.connected()) break;
-    }
-
+    // ===== RESPON =====
+    int status = -1;
+    String body = readHttpResponse(client, status);
     client.stop();
 
-    // Serial.println("FULL RESPONSE: " + body);  // uncomment untuk debug
+    Serial.printf("[STT] HTTP %d  (body %d byte)\n", status, body.length());
 
-    // ================= PARSE JSON =================
-    DynamicJsonDocument doc(8192);
-    DeserializationError err = deserializeJson(doc, body);
-
-    if (err) {
-      Serial.println("JSON parse error!");
-      // kalau parse error → coba lagi
-      delay(500);
+    if (status == 429) {
+      Serial.println("❌ Rate limit / kuota habis: " + body);
+      return "";
+    }
+    if (status == 401 || status == 403) {
+      Serial.println("❌ API key ditolak: " + body);
+      return "";
+    }
+    if (status >= 500) {
+      Serial.println("⚠️ Server Groq error, coba lagi");
+      delay(1000);
       continue;
     }
-
-    // ================= CEK NO SPEECH =================
-    float noSpeechProb = 0.0f;
-    if (doc["segments"].is<JsonArray>() && doc["segments"].size() > 0) {
-      noSpeechProb = doc["segments"][0]["no_speech_prob"].as<float>();
-    }
-
-    // Serial.print("no_speech_prob: "); Serial.println(noSpeechProb);  // debug
-
-    if (noSpeechProb > 0.6f) {
-      Serial.println("❌ Whisper: tidak yakin speech");
+    if (status != 200) {
+      Serial.println("❌ Respon tidak terduga: " + body);
       return "";
     }
 
-    // ================= AMBIL TEKS =================
-    String text = doc["text"].as<String>();
+    // ===== PARSE JSON (hanya field yang dibutuhkan, hemat RAM) =====
+    String json = extractJson(body);
+    if (json.length() == 0) {
+      Serial.println("❌ JSON tidak ditemukan dalam respon");
+      return "";
+    }
+
+    StaticJsonDocument<256> filter;
+    filter["text"] = true;
+    filter["segments"][0]["no_speech_prob"] = true;
+
+    DynamicJsonDocument doc(4096);
+    DeserializationError err = deserializeJson(
+      doc, json, DeserializationOption::Filter(filter));
+    if (err) {
+      Serial.printf("❌ JSON error: %s\n", err.c_str());
+      return "";
+    }
+
+    // ===== CEK NO SPEECH =====
+    // Kalau semua segmen didominasi "tidak ada ucapan", hasil dibuang
+    JsonArray segs = doc["segments"].as<JsonArray>();
+    if (!segs.isNull() && segs.size() > 0) {
+      int noSpeechCount = 0;
+      for (JsonObject s : segs) {
+        if ((s["no_speech_prob"] | 0.0f) > NO_SPEECH_LIMIT) noSpeechCount++;
+      }
+      if (noSpeechCount == (int)segs.size()) {
+        Serial.println("❌ Whisper: tidak ada ucapan");
+        return "";
+      }
+    }
+
+    // ===== AMBIL TEKS =====
+    String text = doc["text"] | "";
     text.trim();
+    Serial.println("[STT] text: \"" + text + "\"");
 
-    // Serial.print("Raw text: "); Serial.println(text);  // debug
-
-    if (text.isEmpty()) return "";
-
-    if (isHallucination(text)) return "";
-
-    return text;  // ← berhasil, keluar dari loop
+    if (isHallucination(text)) {
+      Serial.println("⚠️ Hasil difilter sebagai halusinasi");
+      return "";
+    }
+    return text;
   }
 
-  // semua attempt gagal
-  return "ERROR: Gagal konek setelah 2x percobaan";
+  Serial.println("❌ Gagal konek setelah beberapa percobaan");
+  return "";
 }
